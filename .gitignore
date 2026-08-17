@@ -1,0 +1,16 @@
+# Arquivos de ambiente virtual (onde fica o seu caminho C:\Users\...)
+venv/
+env/
+
+# Variáveis de ambiente (SEU TOKEN DO TELEGRAM - NUNCA SUBA ISSO)
+.env
+
+# Cache do Python
+__pycache__/
+
+# Pasta do perfil do navegador (contém cookies da sua máquina e sessão do Mercado Livre)
+perfil_robo/
+perfil_firefox/
+
+# Imagens de erro geradas pelos prints de tela
+*.png
