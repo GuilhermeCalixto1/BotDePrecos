@@ -5,6 +5,7 @@ from dotenv import load_dotenv
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 from playwright.async_api import async_playwright
+import urllib.parse
 
 load_dotenv()
 TOKEN = os.getenv("TELEGRAM_TOKEN")
@@ -71,79 +72,88 @@ async def raspar_amazon(contexto, produto):
         await page.close()
 
 
-# --- 2. RASPAGEM DO MERCADO LIVRE ---
-async def raspar_mercadolivre(contexto, produto):
+# --- 2. RASPAGEM DO BUSCAPÉ (VIA SCRAPER API) ---
+async def raspar_buscape(contexto, produto):
     page = await contexto.new_page()
     try:
-        termo = produto.replace(" ", "-")
-        await page.goto(f"https://lista.mercadolivre.com.br/{termo}", timeout=30000)
+        termo_formatado = urllib.parse.quote(produto.strip())
+        url_alvo = f"https://www.buscape.com.br/search?q={termo_formatado}"
         
-        await page.wait_for_load_state('domcontentloaded')
+        # Codifica a URL para o ScraperAPI
+        url_alvo_codificada = urllib.parse.quote(url_alvo, safe='')
         
-        try:
-            botao_fechar = page.locator('button[data-testid="action:understood-button"], button:has-text("Continuar sem"), button:has-text("Agora não")')
-            if await botao_fechar.count() > 0:
-                await botao_fechar.first.click(force=True, timeout=3000)
-        except Exception:
-            pass
+        scraper_key = os.getenv("SCRAPERAPI_KEY")
+        if not scraper_key:
+            return "🟢 <b>Buscapé:</b> ❌ SCRAPERAPI_KEY não configurada no .env"
 
-        await page.wait_for_selector('li.ui-search-layout__item, div.poly-card, div.ui-search-result', timeout=15000)
-        card = await page.query_selector('li.ui-search-layout__item, div.poly-card, div.ui-search-result')
+        # Chamada super leve: IP do Brasil, sem renderização pesada
+        url_scraper = f"http://api.scraperapi.com/?api_key={scraper_key}&url={url_alvo_codificada}&country_code=br"
         
-        if card:
-            titulo = None
+        resposta = await contexto.request.get(url_scraper, timeout=45000)
+        
+        if not resposta.ok:
+            return f"🟢 <b>Buscapé:</b> ❌ Erro no proxy (HTTP {resposta.status})."
             
-            seletores_titulo = [
-                '.poly-component__title',
-                'h2.ui-search-item__title',
-                'a.ui-search-link__title-card',
-                'h2',
-                'h3'
-            ]
+        html_retornado = await resposta.text()
+        
+        # Injeta o HTML retornado no Playwright
+        await page.set_content(html_retornado)
+        
+        # O Buscapé costuma usar <h2> para o título dos produtos na lista principal
+        await page.wait_for_selector('h2', timeout=15000)
+        titulos = await page.query_selector_all('h2')
+        
+        for h2 in titulos:
+            titulo_texto = (await h2.inner_text()).strip()
             
-            for sel in seletores_titulo:
-                el = await card.query_selector(sel)
-                if el:
-                    texto = (await el.inner_text()).strip()
-                    if texto and len(texto) > 5 and not texto.startswith("R$"):
-                        titulo = texto
+            # Filtra sujeiras ou títulos minúsculos
+            if len(titulo_texto) < 10:
+                continue
+                
+            # Sobe 3 níveis no HTML para pegar o "card" inteiro que contém esse título
+            card = await h2.evaluate_handle('''node => {
+                let curr = node;
+                for(let i=0; i<3; i++) {
+                    if(curr.parentElement) curr = curr.parentElement;
+                }
+                return curr;
+            }''')
+            
+            texto_card = await card.inner_text()
+            
+            # Valida se realmente é um card de produto (tem R$)
+            if "R$" in texto_card:
+                linhas = [l.strip() for l in texto_card.split('\n') if l.strip()]
+                preco = "Preço indisponível"
+                
+                for linha in linhas:
+                    if "R$" in linha:
+                        preco = linha
                         break
-
-            link_el = await card.query_selector('a.poly-component__title, a.ui-search-link, a[href*="mercadolivre.com.br/MLB-"], a[href*="/p/"]')
-            link = await link_el.get_attribute('href') if link_el else ""
-            
-            if not titulo and link_el:
-                attr_title = await link_el.get_attribute('title')
-                if attr_title and len(attr_title.strip()) > 5:
-                    titulo = attr_title.strip()
-
-            if not titulo:
-                texto_completo = await card.inner_text()
-                linhas = [l.strip() for l in texto_completo.split('\n') if l.strip()]
-                for l in linhas:
-                    if len(l) > 10 and not any(l.startswith(prefix) for prefix in ["R$", "por ", "em ", "Frete", "Cupom"]):
-                        titulo = l
-                        break
-
-            titulo = titulo if titulo else "Título indisponível"
-            preco_el = await card.query_selector('.andes-money-amount__fraction')
-            preco = await preco_el.inner_text() if preco_el else "Preço indisponível"
-            link_limpo = link.split("?")[0] if link else ""
-            
-            # <-- RETORNO HTML ATUALIZADO AQUI
-            titulo_escapado = html.escape(titulo)
-            return f"🟨 <b>Mercado Livre:</b> R$ {preco}\n{titulo_escapado}\n🔗 <a href=\"{link_limpo}\">Comprar no Mercado Livre</a>"
-        else:
-            return "🟨 <b>Mercado Livre:</b> ❌ Nenhum produto encontrado."
-            
+                        
+                link_elemento = await card.query_selector('a')
+                link_limpo = "https://www.buscape.com.br"
+                
+                if link_elemento:
+                    link_parcial = await link_elemento.get_attribute('href')
+                    if link_parcial:
+                        if link_parcial.startswith('http'):
+                            link_limpo = link_parcial.split("?")[0]
+                        else:
+                            link_limpo = f"https://www.buscape.com.br{link_parcial}".split("?")[0]
+                            
+                titulo_escapado = html.escape(titulo_texto)
+                return f"🟢 <b>Buscapé:</b> {preco}\n{titulo_escapado}\n🔗 <a href='{link_limpo}'>Ver no Buscapé</a>"
+                
+        return "🟢 <b>Buscapé:</b> ❌ Nenhum produto encontrado."
+        
     except Exception as e:
-        print(f"Erro interno Mercado Livre: {e}")
-        await page.screenshot(path="erro_mercadolivre.png")
-        return "🟨 <b>Mercado Livre:</b> ❌ Erro ao carregar página."
+        print(f"Erro interno Buscapé: {e}")
+        # Mantemos o print de segurança caso o layout mude!
+        await page.screenshot(path="erro_buscape.png", full_page=True)
+        return "🟢 <b>Buscapé:</b> ❌ Falha na consulta."
     finally:
         await page.close()
-
-
 # --- 3. RASPAGEM DA AMERICANAS ---
 async def raspar_americanas(contexto, produto):
     page = await contexto.new_page()
@@ -151,44 +161,70 @@ async def raspar_americanas(contexto, produto):
         termo_formatado = produto.replace(" ", "+")
         await page.goto(f"https://www.americanas.com.br/busca/{termo_formatado}", timeout=30000)
         
-        await page.wait_for_load_state('networkidle', timeout=15000)
-        
+        # Fecha pop-ups e banners de cookies
         await page.evaluate('''() => {
             const modais = document.querySelectorAll('div[role="dialog"], div[class*="cookie"], div[class*="bottom-sheet"]');
             modais.forEach(el => el.remove());
         }''')
         
-        await page.wait_for_selector('h3', timeout=10000)
+        await page.wait_for_selector('h3', timeout=15000)
         titulos_h3 = await page.query_selector_all('h3')
         
         if titulos_h3:
             for h3 in titulos_h3:
-                texto_titulo = await h3.inner_text()
-                if len(texto_titulo) > 10:
-                    card = await h3.evaluate_handle('el => el.closest("a")')
-                    if not card:
-                        continue
-                        
-                    link_relativo = await card.get_attribute('href')
-                    texto_card = await card.inner_text()
+                titulo_texto = (await h3.inner_text()).strip()
+                
+                # Ignora h3 que sejam vazios ou irrelevantes
+                if len(titulo_texto) < 5:
+                    continue
+                    
+                # O Truque Ninja: Sobe 4 níveis no HTML para pegar a caixa inteira do produto
+                dados_card = await h3.evaluate('''el => {
+                    let curr = el;
+                    for(let i=0; i<4; i++) {
+                        if(curr.parentElement) curr = curr.parentElement;
+                    }
+                    
+                    // Caça o primeiro link que existir dentro dessa caixa
+                    const a = curr.querySelector("a");
+                    
+                    return {
+                        texto_completo: curr.innerText,
+                        href: a ? a.getAttribute("href") : null
+                    };
+                }''')
+                
+                if not dados_card or not dados_card['href']:
+                    continue
+                    
+                texto_card = dados_card['texto_completo']
+                link_relativo = dados_card['href']
+                
+                # Agora sim, validamos se o card INTEIRO contém o preço
+                if "R$" in texto_card:
+                    linhas = [l.strip() for l in texto_card.split('\n') if l.strip()]
                     
                     preco = "Preço indisponível"
-                    if "R$" in texto_card:
-                        partes = texto_card.split("R$")
-                        if len(partes) > 1:
-                            preco = "R$ " + partes[1].split("\n")[0].strip()
+                    for linha in linhas:
+                        if "R$" in linha:
+                            preco = linha
+                            break
                     
-                    link_completo = f"https://www.americanas.com.br{link_relativo}"
-                    
-                    # <-- RETORNO HTML ATUALIZADO AQUI
-                    titulo_escapado = html.escape(texto_titulo)
+                    # Garante que o link está formatado corretamente
+                    if link_relativo.startswith('http'):
+                        link_completo = link_relativo
+                    else:
+                        link_completo = f"https://www.americanas.com.br{link_relativo}"
+                        
+                    titulo_escapado = html.escape(titulo_texto)
                     return f"🟥 <b>Americanas:</b> {preco}\n{titulo_escapado}\n🔗 <a href=\"{link_completo}\">Comprar na Americanas</a>"
-            
+        
         return "🟥 <b>Americanas:</b> ❌ Nenhum produto encontrado."
             
     except Exception as e:
         print(f"Erro interno Americanas: {e}")
-        await page.screenshot(path="erro_americanas.png")
+        # Mantém o print de segurança caso mude o layout
+        await page.screenshot(path="erro_americanas.png", full_page=True)
         return "🟥 <b>Americanas:</b> ❌ Não encontrado ou instável."
     finally:
         await page.close()
@@ -215,7 +251,7 @@ async def buscar_em_todas_as_lojas(produto):
         
         resultados = await asyncio.gather(
             raspar_amazon(contexto, produto),
-            raspar_mercadolivre(contexto, produto),
+            raspar_buscape(contexto, produto),
             raspar_americanas(contexto, produto)
         )
         
